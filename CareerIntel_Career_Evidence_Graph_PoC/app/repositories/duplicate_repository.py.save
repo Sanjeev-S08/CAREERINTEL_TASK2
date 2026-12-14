@@ -1,0 +1,139 @@
+
+import math
+from app.database import get_connection
+from psycopg.types.json import Jsonb
+
+def cosine_similarity(vector_a: list[float], vector_b: list[float]) -> float:
+    """
+    Calculate cosine similarity between two embedding vectors.
+    Returns a value between -1 and 1.
+    """
+
+    if len(vector_a) != len(vector_b):
+        raise ValueError("Embedding dimensions must match")
+
+    if not vector_a or not vector_b:
+        raise ValueError("Embedding vectors cannot be empty")
+
+    dot_product = sum(a * b for a, b in zip(vector_a, vector_b))
+
+    magnitude_a = math.sqrt(sum(a * a for a in vector_a))
+    magnitude_b = math.sqrt(sum(b * b for b in vector_b))
+
+    if magnitude_a == 0 or magnitude_b == 0:
+        raise ValueError("Embedding vectors cannot have zero magnitude")
+
+    similarity = dot_product / (magnitude_a * magnitude_b)
+
+    return max(-1.0, min(1.0, similarity))
+
+
+def get_user_embeddings(user_id: str, model_name: str):
+    """
+    Retrieve stored embeddings belonging only to the requested user
+    and embedding model.
+    """
+
+    if not user_id or not model_name:
+        raise ValueError("user_id and model_name are required")
+
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT claim_id, embedding, dimensions
+                FROM claim_embeddings
+                WHERE user_id = %s
+                  AND model_name = %s
+                """,
+                (user_id, model_name),
+            )
+
+            rows = cur.fetchall()
+
+    return [
+        {
+            "claim_id": str(row[0]),
+            "embedding": row[1],
+            "dimensions": row[2],
+        }
+        for row in rows
+    ]
+def save_claim_embedding(
+    claim_id: str,
+    user_id: str,
+    embedding: list[float],
+    model_name: str,
+):
+    """
+    Store an embedding for a claim.
+
+    The claim must belong to the specified user.
+    """
+
+    if not claim_id or not user_id or not model_name:
+        raise ValueError("claim_id, user_id and model_name are required")
+
+    if not embedding:
+        raise ValueError("Embedding cannot be empty")
+
+    if not all(math.isfinite(value) for value in embedding):
+        raise ValueError("Embedding must contain only finite numbers")
+
+    dimensions = len(embedding)
+
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT 1
+                FROM career_claims
+                WHERE claim_id = %s
+                  AND user_id = %s
+                """,
+                (claim_id, user_id),
+            )
+
+            if cur.fetchone() is None:
+                raise ValueError("Claim not found for this user")
+
+            cur.execute(
+                """
+                INSERT INTO claim_embeddings (
+                    claim_id,
+                    user_id,
+                    embedding,
+                    model_name,
+                    dimensions
+                )
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (claim_id, model_name)
+                DO UPDATE SET
+                    embedding = EXCLUDED.embedding,
+                    dimensions = EXCLUDED.dimensions,
+                    user_id = EXCLUDED.user_id,
+                    created_at = NOW()
+                RETURNING embedding_id
+                """,
+                (
+                    claim_id,
+                    user_id,
+                    Jsonb(embedding),
+                    model_name,
+                    dimensions,
+                ),
+            )
+
+            embedding_id = cur.fetchone()[0]
+
+        conn.commit()
+
+    return {
+        "embedding_id": str(embedding_id),
+        "claim_id": claim_id,
+        "user_id": user_id,
+        "model_name": model_name,
+        "dimensions": dimensions,
+    }
+
+
